@@ -69,7 +69,7 @@ mock.module("@octopus/db", () => ({ prisma: {
   repository: { findUnique: async () => repo, findMany: async () => [{ id: repo.id, activeIndexGeneration: null }] },
   systemConfig: { findUnique: async () => null },
   reviewIssue: { findMany: async () => [] },
-  reviewAttempt: { findFirst: async () => null },
+  reviewAttempt: { findFirst: async () => null, findMany: async () => [] },
   pullRequest: { findUnique: async () => pr, updateMany: async () => ({ count: 1 }) },
 } }));
 let embeddingFailure = false;
