@@ -6,6 +6,7 @@ import { isOrgOverSpendLimit } from "@/lib/cost";
 import { getEmbedConfig, type EmbedConfig } from "@/lib/embed-config";
 import { validateProviderUrl } from "@/lib/providers/url-validation";
 import { EmbeddingDimensionError, MissingEmbeddingKeyError, OllamaEmbeddingResponseError, OllamaEmbeddingUrlError } from "@/lib/embedding-error";
+import { asBudgetError } from "@/lib/llm-budget";
 
 let openai: OpenAI | null = null;
 
@@ -187,7 +188,7 @@ async function embedWithOpenAI(
         err instanceof OpenAI.APIError &&
         err.status === 400 &&
         /maximum request size|tokens per request/i.test(err.message);
-      if (!isTokenLimit || batch.length <= 1) throw err;
+      if (!isTokenLimit || batch.length <= 1) throw asBudgetError(err);
       const mid = Math.floor(batch.length / 2);
       await embedBatch(batch.slice(0, mid));
       await embedBatch(batch.slice(mid));

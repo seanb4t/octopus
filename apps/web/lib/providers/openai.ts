@@ -5,6 +5,7 @@ import { createHmac } from "node:crypto";
 import { CACHE_BREAKPOINT } from "./system-cache";
 import type { Provider, AiCreateParams, AiResponse } from "./index";
 import { stripLoneSurrogates } from "./sanitize";
+import { asBudgetError } from "../llm-budget";
 
 let platformClient: OpenAI | null = null;
 
@@ -92,56 +93,64 @@ export const openaiProvider: Provider = {
   name: "openai",
   supportsJsonSchema: true,
   async create(params: AiCreateParams, apiKey?: string | null, orgId?: string | null): Promise<AiResponse> {
-    const client = getClient(apiKey);
-    const cacheKey = promptCacheKey(params, apiKey || process.env.OPENAI_API_KEY, orgId);
-
-    if (usesResponsesApi(params.model)) {
-      return callOpenAIResponses(client, params, cacheKey);
+    try {
+      return await createWithOpenAI(params, apiKey, orgId);
+    } catch (err) {
+      throw asBudgetError(err);
     }
-
-    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
-    if (params.system) {
-      messages.push({ role: "system", content: stripLoneSurrogates(params.system) });
-    }
-    for (const m of params.messages) {
-      messages.push({ role: m.role, content: stripLoneSurrogates(m.content) });
-    }
-
-    // Stream so the response headers arrive at once. A non-streamed call that
-    // sends no headers in 300 seconds hits the undici headersTimeout of Node's fetch.
-    const response = await client.chat.completions.stream(observeAiRequest(params, "openai", {
-      model: params.model,
-      max_completion_tokens: params.maxTokens,
-      ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
-      messages,
-      stream_options: { include_usage: true },
-      ...(params.responseSchema
-        ? {
-            response_format: {
-              type: "json_schema" as const,
-              json_schema: {
-                name: params.responseSchema.name,
-                schema: params.responseSchema.schema,
-                strict: true,
-              },
-            },
-          }
-        : {}),
-    }), sdkRequestOptions(params)).finalChatCompletion();
-
-    const text = response.choices[0]?.message?.content ?? "";
-
-    return {
-      text,
-      completion: completionEvidence(response.choices[0]?.finish_reason, ["stop"]),
-      provider: "openai",
-      model: params.model,
-      usage: {
-        inputTokens: response.usage?.prompt_tokens ?? 0,
-        outputTokens: response.usage?.completion_tokens ?? 0,
-        cacheReadTokens: response.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-        cacheWriteTokens: cacheWrites(response.usage?.prompt_tokens_details),
-      },
-    };
   },
 };
+
+async function createWithOpenAI(params: AiCreateParams, apiKey?: string | null, orgId?: string | null): Promise<AiResponse> {
+  const client = getClient(apiKey);
+  const cacheKey = promptCacheKey(params, apiKey || process.env.OPENAI_API_KEY, orgId);
+
+  if (usesResponsesApi(params.model)) {
+    return callOpenAIResponses(client, params, cacheKey);
+  }
+
+  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
+  if (params.system) {
+    messages.push({ role: "system", content: stripLoneSurrogates(params.system) });
+  }
+  for (const m of params.messages) {
+    messages.push({ role: m.role, content: stripLoneSurrogates(m.content) });
+  }
+
+  // Stream so the response headers arrive at once. A non-streamed call that
+  // sends no headers in 300 seconds hits the undici headersTimeout of Node's fetch.
+  const response = await client.chat.completions.stream(observeAiRequest(params, "openai", {
+    model: params.model,
+    max_completion_tokens: params.maxTokens,
+    ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
+    messages,
+    stream_options: { include_usage: true },
+    ...(params.responseSchema
+      ? {
+          response_format: {
+            type: "json_schema" as const,
+            json_schema: {
+              name: params.responseSchema.name,
+              schema: params.responseSchema.schema,
+              strict: true,
+            },
+          },
+        }
+      : {}),
+  }), sdkRequestOptions(params)).finalChatCompletion();
+
+  const text = response.choices[0]?.message?.content ?? "";
+
+  return {
+    text,
+    completion: completionEvidence(response.choices[0]?.finish_reason, ["stop"]),
+    provider: "openai",
+    model: params.model,
+    usage: {
+      inputTokens: response.usage?.prompt_tokens ?? 0,
+      outputTokens: response.usage?.completion_tokens ?? 0,
+      cacheReadTokens: response.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+      cacheWriteTokens: cacheWrites(response.usage?.prompt_tokens_details),
+    },
+  };
+}

@@ -61,6 +61,7 @@ import { buildGeneratedMatcher } from "@/lib/generated-files";
 import { MAX_DIFF_CHARS } from "@/lib/diff-truncate";
 import { completeReviewCandidate, isCompleteReviewModel, reviewCandidateSha256, assertReviewProcessingActive, isReviewCancelled, CapacityAdmissionError, ReviewProcessingExpiredError, type CompleteReviewAdmission, type ReviewExecutionWindow } from "@/lib/review-capacity";
 import { AiProviderFailure, safeErrorDetails } from "@/lib/provider-failure";
+import { LlmBudgetExceededError } from "@/lib/llm-budget";
 import { confirmCompleteReviewCurrent, confirmGenerationRetryCurrent } from "@/lib/review-capacity-current";
 import { prepareReviewInput, applyReviewCoverage, coverageSummary, coverageCounts, diffFingerprint, findingsSummarySection, reviewCheckResult, reviewAssessmentComplete, generationFailureCode, type ReviewInput, type ReviewCoverage, type ReviewOutcome } from "@/lib/review-coverage";
 import { findReusableAttempt } from "@/lib/review-reuse";
@@ -1488,8 +1489,8 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
       return;
     }
 
-    // A push that leaves the diff against the base unchanged reuses the last
-    // completed attempt: no model call, no new inline comment, one review that
+    // A push whose diff against the base an earlier attempt reviewed reuses that
+    // attempt: no model call, no new inline comment, one review that
     // carries the earlier findings forward, and the check run of that attempt.
     // A review requested by a comment always runs the model.
     coverage.diffFingerprint = diffFingerprint(diff);
@@ -2823,7 +2824,12 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
       err = new ReviewProcessingExpiredError();
     }
     outcomeHandedOff = false;
-    const errorMessage = failureStage === "indexing"
+    // A refused call for a used-up LLM budget names the budget, at any stage. The fixed text holds no part of the
+    // refusal, which names the key. The review is not retried: the budget does not come back within the job window.
+    const budgetUsedUp = err instanceof LlmBudgetExceededError
+      || (err instanceof AiProviderFailure ? err.details : safeErrorDetails(err)).category === "llm_budget_exceeded";
+    const errorMessage = budgetUsedUp ? "The LLM budget of the Octopus key is used up, so no review ran"
+      : failureStage === "indexing"
       ? err instanceof SupersededIndexError ? "Indexing attempt is no longer current"
         : err instanceof ReviewProcessingExpiredError ? "Review processing cancelled or expired before completion"
         : "Review failed while preparing the repository"
@@ -2834,7 +2840,8 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
         : failureStage === "publication" ? "Review failed while publishing the review"
         : failureStage === "generation" && !(err instanceof AiProviderFailure || err instanceof CapacityAdmissionError) ? "Review failed during generation"
         : err instanceof Error ? err.message : "Unknown error";
-    console.error(`[reviewer] Review failed for PR #${pr.number}:`, failureStage === "indexing" ? errorMessage : safeErrorDetails(err instanceof AiProviderFailure || err instanceof CapacityAdmissionError ? err.details : err));
+    if (budgetUsedUp) console.error(`[reviewer] LLM budget used up, no review ran for PR #${pr.number}`);
+    else console.error(`[reviewer] Review failed for PR #${pr.number}:`, failureStage === "indexing" ? errorMessage : safeErrorDetails(err instanceof AiProviderFailure || err instanceof CapacityAdmissionError ? err.details : err));
 
     // A deadline can expire while a completed assessment is being committed. Keep that immutable
     // record and append the interrupted processing outcome before publishing any scored completion.
@@ -2859,7 +2866,7 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
       await exhaustGenerationAttempts(outcomeKey).catch(e => console.error("[reviewer] Failed to close the generation budget:", safeErrorDetails(e)));
     }
     // Only after an admitted retry was dispatched and failed as well; a retry refused before dispatch leaves no earlier attempt.
-    const interruptedTwice = failureStage === "generation" && !attemptCoverage?.assessment?.responseSha256 && attemptCoverage?.assessment?.attempts?.length === 1
+    const interruptedTwice = !budgetUsedUp && failureStage === "generation" && !attemptCoverage?.assessment?.responseSha256 && attemptCoverage?.assessment?.attempts?.length === 1
       ? `Review generation was interrupted twice and was not completed. No score was produced. Comment \`${isForgejo ? "@octopus" : "@octopus-review"}\` to run it again.` : null;
     const failureBody = attemptCoverage?.assessment && !attemptSaved
       ? applyReviewCoverage(`## 🐙 Octopus Review\n\n${interruptedTwice ?? "Assessment failed or was interrupted. No complete assessment is available."}`, attemptCoverage, failureAttemptId) : null;
@@ -2888,7 +2895,8 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
         checkRunId,
         "failure",
         {
-          title: attemptCoverage?.assessment?.failure?.stage === "generation" ? "Review generation failed" : "Review failed",
+          title: budgetUsedUp ? "Review failed — LLM budget used up"
+            : attemptCoverage?.assessment?.failure?.stage === "generation" ? "Review generation failed" : "Review failed",
           summary: `${interruptedTwice ?? `Octopus Review encountered an error: ${errorMessage}${failureCode ? "." : ""}`}${failureCode ? ` Attempt: ${failureAttemptId}. Failure code: \`${failureCode}\`.` : ""}`,
         },
       ).catch((e) => console.error("[reviewer] Failed to update check run:", safeErrorDetails(e)));

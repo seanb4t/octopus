@@ -23,7 +23,10 @@ const interruptedAttempts: unknown[] = [];
 const refusalFlow = process.argv.includes("--provider-refusal");
 const providerErrorPrivacy = process.argv.includes("--provider-error-privacy");
 const generationRetry = process.argv.includes("--generation-retry");
-const generationDiagnostic = process.argv.includes("--generation-failure-diagnostic") || generationRetry;
+const budgetRefusal = process.argv.includes("--budget-refusal");
+// The call that LiteLLM refuses for a used-up budget in the --budget-refusal scenario.
+let budgetStage: "embeddings" | "review" | null = null;
+const generationDiagnostic = process.argv.includes("--generation-failure-diagnostic") || generationRetry || budgetRefusal;
 type GenerationOutcome = "terminated" | "unavailable" | "organization-auth" | "rate-limit" | "unknown" | "deadline" | "setup" | "success";
 let generationFailure: GenerationOutcome = "terminated";
 // Scripted primary-generation outcomes; when empty every dispatch fails with `generationFailure`.
@@ -167,6 +170,11 @@ const db = {
     assert.ok(select.coverage === true && (select.outcome === undefined || select.outcome === true), JSON.stringify(select));
     if (lookupFailure) throw new Error("fixture lookup failure");
     return prior ? { coverage: prior, ...(select.outcome ? { outcome: priorOutcome } : {}) } : null;
+  }, findMany: async (query: unknown) => {
+    // The reuse lookup reads the newest 50 attempts of the pull request.
+    assert.deepEqual(query, { where: { pullRequestId: "pr" }, orderBy: { createdAt: "desc" }, take: 50, select: { coverage: true, outcome: true } });
+    if (lookupFailure) throw new Error("fixture lookup failure");
+    return prior ? [{ coverage: prior, outcome: priorOutcome }] : [];
   }, findUnique: async ({ where }: { where: { id: string } }) => {
     const row = archived.find(attempt => attempt.id === where.id);
     return row ? { id: row.id, reviewBody: row.body, coverage: row.coverage, delivery: deliveries.get(row.id) ?? null } : null;
@@ -220,6 +228,7 @@ const db = {
 };
 mock.module("@octopus/db", () => ({ prisma: db }));
 mock.module("@/lib/embeddings", () => ({ createEmbeddings: async (texts: string[]) => {
+  if (budgetStage === "embeddings") { const { LlmBudgetExceededError } = await import("@/lib/llm-budget"); throw new LlmBudgetExceededError(); }
   if (embeddingErrorPrivacy) {
     embeddingCalls++;
     if (embeddingCancelPrivacy) { adaptiveAbort.abort(new Error("synthetic-embedding-private")); throw adaptiveAbort.signal.reason; }
@@ -269,6 +278,7 @@ mock.module("@/lib/ai-router", () => ({ credentialRouteUnchanged: async () => { 
     // Provider setup fails before any request is sent.
     if (outcome === "setup") throw new Error("synthetic-setup-secret");
     generationDispatches++;
+    if (budgetStage === "review") { const { LlmBudgetExceededError } = await import("@/lib/llm-budget"); throw new AiProviderFailure(new LlmBudgetExceededError(), "openai", params.model, "platform"); }
     if (outcome !== "success") {
       if (recordRequests) params.onRequest?.({ provider: "openai", model: params.model, sha256: "fixture", inputPreserved: true });
       // The job deadline passes while the provider is still generating.
@@ -653,6 +663,28 @@ if (localClassification) {
   process.exit(0);
 }
 const { processReview } = await import("@/lib/reviewer");
+if (budgetRefusal) {
+  const originalError = console.error;
+  const errors: unknown[][] = [];
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  try {
+    for (const stage of ["embeddings", "review"] as const) {
+      budgetStage = stage;
+      pr.status = "pending";
+      summaries.length = 0; checkOutputs.length = 0; reviewUpdates.length = 0; events.length = 0; errors.length = 0;
+      const beforeCalls = generationDispatches;
+      await processReview("pr", { jobId: "fixture", deadlineEpochMs: Date.now() + 900000, signal: new AbortController().signal, remainingMs: () => 900000 });
+      const output = checkOutputs.at(-1) as { title: string; summary: string } | undefined;
+      assert.equal(output?.title, "Review failed — LLM budget used up", stage);
+      assert.match(output?.summary ?? "", /LLM budget of the Octopus key is used up, so no review ran/);
+      assert.ok(errors.some(args => typeof args[0] === "string" && args[0].startsWith("[reviewer] LLM budget used up")), `${stage} logs the budget`);
+      assert.doesNotMatch(inspect({ errors, summaries, checkOutputs, reviewUpdates, events }, { depth: 20 }), /sk-/);
+      assert.equal(generationDispatches, beforeCalls + (stage === "review" ? 1 : 0), "a budget refusal is not retried");
+      console.log(`PASS budget refusal at ${stage}`);
+    }
+  } finally { console.error = originalError; }
+  process.exit(0);
+}
 if (generationRetry) {
   const errors: unknown[][] = [];
   const originalError = console.error;
