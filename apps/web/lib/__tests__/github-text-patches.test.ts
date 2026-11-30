@@ -48,14 +48,25 @@ describe("GitHub missing added text patches", () => {
   const metadata: [string, Record<string, unknown>][] = [
     ["missing blob", { sha: undefined }], ["short blob", { sha: "a".repeat(7) }],
     ["wrong blob", { sha: "a".repeat(40) }], ["null blob", { sha: "0".repeat(40) }],
-    ["missing additions", { additions: undefined }], ["string additions", { additions: "1" }],
-    ["wrong count", { additions: 2 }], ["noninteger count", { additions: 1.5 }],
-    ["unsafe count", { additions: Number.MAX_SAFE_INTEGER + 1 }],
-    ["deletions", { deletions: 1 }], ["missing deletions", { deletions: undefined }],
     ["modified", { status: "modified" }], ["removed", { status: "removed" }],
     ["renamed", { status: "renamed" }], ["previous path", { previous_filename: "old.html" }],
     ["null patch", { patch: null }], ["empty patch", { patch: "" }], ["malformed patch", { patch: "bad patch" }],
   ];
+  // Past its patch limit GitHub reports 0 lines, so the blob id is the proof, not the counts.
+  const counts: [string, Record<string, unknown>][] = [
+    ["no line counts", { additions: 0, deletions: 0 }], ["missing additions", { additions: undefined }],
+    ["string additions", { additions: "1" }], ["wrong count", { additions: 2 }],
+    ["deletions", { deletions: 1 }], ["missing deletions", { deletions: undefined }],
+  ];
+  for (const [label, change] of counts) {
+    it(`recovers an added file whatever counts GitHub reports: ${label}`, async () => {
+      const fixture = added();
+      const input = await fetch([{ ...fixture.file, ...change }], fixture.diff);
+      expect(input.files[0].patch).toBe(fixture.patch);
+      expect(prepareReviewInput(input, { maxChars: 1000 }).coverage.files[0].state).toBe("supplied");
+    });
+  }
+
   for (const [label, change] of metadata) {
     it(`does not replace absent or contradictory evidence: ${label}`, async () => {
       const fixture = added();
