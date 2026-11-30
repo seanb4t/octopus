@@ -165,6 +165,39 @@ describe("the base read limits", () => {
     expect(input.files.filter(f => f.unavailable === unavailableReasons.tooLarge).length).toBe(2);
   });
 
+  it("spends no read on a file that .octopusignore drops", async () => {
+    const edit = (p: string) => ({
+      file: { filename: p, status: "modified", additions: 0, deletions: 0, sha: gitBlobSha("b\n") },
+      section: `diff --git a/${p} b/${p}\nindex ${gitBlobSha("a\n").slice(0, 9)}..${gitBlobSha("b\n").slice(0, 9)} 100644\n--- a/${p}\n+++ b/${p}\n@@ -1 +1 @@\n-a\n+b\n`,
+    });
+    // More ignored files than the limit come first, as the build output of engram#1008 did.
+    const all = [...Array.from({ length: MAX_BASE_READ_FILES + 5 }, (_, i) => edit(`static/f${i}.js`)), edit("src/main.ts")];
+    const reads: string[] = [];
+    const input = (await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars: 200_000,
+      fetchDiff: async () => all.map(e => e.section).join(""),
+      readJson: async suffix => suffix ? all.map(e => e.file) : { head: { sha: head }, base: { sha: base }, changed_files: all.length },
+      readMergeBase: async () => base,
+      readFile: async path => { reads.push(path); return { content: "a\n" }; },
+      readIgnored: async ({ baseSha }) => { expect(baseSha).toBe(base); return path => path.startsWith("static/"); },
+    })).input;
+    expect(reads).toEqual(["src/main.ts"]);
+    expect(input.files.at(-1)).toMatchObject({ path: "src/main.ts", deletions: 1, additions: 1 });
+    expect(input.files.at(-1)!.patch).toBeDefined();
+  });
+
+  it("counts every file when the ignore rules cannot be read", async () => {
+    const p = "src/a.ts";
+    const raw = `diff --git a/${p} b/${p}\nindex ${gitBlobSha("a\n").slice(0, 9)}..${gitBlobSha("b\n").slice(0, 9)} 100644\n--- a/${p}\n+++ b/${p}\n@@ -1 +1 @@\n-a\n+b\n`;
+    const input = (await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars: 200_000,
+      fetchDiff: async () => raw,
+      readJson: async suffix => suffix ? [{ filename: p, status: "modified", additions: 0, deletions: 0, sha: gitBlobSha("b\n") }] : { head: { sha: head }, base: { sha: base }, changed_files: 1 },
+      readMergeBase: async () => base,
+      readFile: async () => ({ content: "a\n" }),
+      readIgnored: async () => { throw new Error("contents API failed"); },
+    })).input;
+    expect(input.files[0].patch).toBeDefined();
+  });
+
   it("caps one base read at 1,000,000 bytes", () => {
     expect(MAX_BASE_READ_BYTES).toBe(1_000_000);
   });
