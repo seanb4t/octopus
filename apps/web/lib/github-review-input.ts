@@ -24,6 +24,8 @@ export async function fetchGitHubReviewInput(options: {
   readMergeBase?: (revision: { headSha: string; baseSha: string }) => Promise<string | undefined>;
   /** One file at a commit. Returns tooLarge past MAX_BASE_READ_BYTES, undefined when absent. */
   readFile?: (path: string, ref: string) => Promise<BaseContent>;
+  /** The .octopusignore rules at the PR base. An ignored file uses no base read. */
+  readIgnored?: (revision: { headSha: string; baseSha: string }) => Promise<((path: string) => boolean) | undefined>;
 }): Promise<{ input: ReviewInput; rawDiff: string }> {
   const before = await options.readJson("") as PullMetadata;
   if (!before.head?.sha || !before.base?.sha || (options.expectedHead && before.head.sha !== options.expectedHead)) {
@@ -42,9 +44,14 @@ export async function fetchGitHubReviewInput(options: {
   let sourceChars = 0, supportingChars = 0;
   let inventoryComplete = false;
   let mergeBase: Promise<string | undefined> | undefined;
+  let ignored: Promise<((path: string) => boolean) | undefined> | undefined;
   let baseReads = 0;
   const readBase = async (path: string): Promise<BaseContent> => {
     if (!options.readMergeBase || !options.readFile) return;
+    // The review drops an ignored file later, so its read would only spend the limit.
+    // If the rules cannot be read, every file counts, and the later filter still applies.
+    ignored ??= options.readIgnored?.(revision).catch(() => undefined) ?? Promise.resolve(undefined);
+    if ((await ignored)?.(path)) return;
     if (baseReads >= MAX_BASE_READ_FILES) return { tooLarge: true };
     baseReads++;
     mergeBase ??= options.readMergeBase(revision).catch(() => undefined);
