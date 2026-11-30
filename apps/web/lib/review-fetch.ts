@@ -1,3 +1,29 @@
+/** Read a UTF-8 body up to maxBytes. Stops at the cap without reading the rest. */
+export async function readReviewText(response: Response, maxBytes: number): Promise<{ text: string } | { tooLarge: true }> {
+  if (!response.body) return { text: "" };
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0, text = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return { text: text + decoder.decode() };
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** Bound the serialized provider page before JSON parsing. Large pages fail
  * explicitly; they must never turn into a partial array that looks complete. */
 export async function readReviewJson<T = unknown>(response: Response, maxBytes = 16 * 1024 * 1024): Promise<T> {

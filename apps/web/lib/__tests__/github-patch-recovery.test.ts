@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fetchGitHubReviewInput, MAX_BASE_READ_BYTES, MAX_BASE_READ_FILES } from "@/lib/github-review-input";
 import { gitBlobSha, unavailableReasons, type BaseContent } from "@/lib/github-text-patches";
 import { prepareReviewInput } from "@/lib/review-coverage";
+import { readReviewText } from "@/lib/review-fetch";
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, "fixtures", name), "utf8");
 const head = "1".repeat(40), base = "2".repeat(40);
@@ -166,5 +167,19 @@ describe("the base read limits", () => {
 
   it("caps one base read at 1,000,000 bytes", () => {
     expect(MAX_BASE_READ_BYTES).toBe(1_000_000);
+  });
+
+  it("stops a streamed body at the cap, with no content-length", async () => {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) { pulled++; controller.enqueue(new Uint8Array(400_000).fill(97)); },
+    });
+    expect(await readReviewText(new Response(body), MAX_BASE_READ_BYTES)).toEqual({ tooLarge: true });
+    expect(pulled).toBeLessThan(5);
+  });
+
+  it("returns a body under the cap and refuses one that is not UTF-8", async () => {
+    expect(await readReviewText(new Response("a\nb\n"), MAX_BASE_READ_BYTES)).toEqual({ text: "a\nb\n" });
+    await expect(readReviewText(new Response(new Uint8Array([0xff, 0xfe])), MAX_BASE_READ_BYTES)).rejects.toThrow();
   });
 });
