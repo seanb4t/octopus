@@ -1,26 +1,41 @@
 import { describe, expect, it } from "bun:test";
 import { fetchGitHubReviewInput } from "@/lib/github-review-input";
+import { applyTextHunks, gitBlobSha, type BaseContent } from "@/lib/github-text-patches";
 import { prepareReviewInput } from "@/lib/review-coverage";
 
-const head = "1".repeat(40), base = "2".repeat(40);
-const blob = "5b0535786022ecb2c66abe99982594b4c4aa6b53";
+const head = "1".repeat(40), base = "2".repeat(40), mergeBase = "4".repeat(40);
 const path = "openspec/changes/example/review.md";
 
 // Two hunks with three lines of context, as GitHub's raw diff renders them:
 // one line inserted after line 3, then old line 23 removed.
 const line = (n: number) => `line ${n}`;
+const baseContent = Array.from({ length: 30 }, (_, i) => line(i + 1) + "\n").join("");
 const hunk1 = "@@ -1,6 +1,7 @@ # Review\n" + [1, 2, 3].map(n => ` ${line(n)}\n`).join("") + "+inserted\n" + [4, 5, 6].map(n => ` ${line(n)}\n`).join("");
 const hunk2 = "@@ -20,7 +21,6 @@\n" + [20, 21, 22].map(n => ` ${line(n)}\n`).join("") + `-${line(23)}\n` + [24, 25, 26].map(n => ` ${line(n)}\n`).join("");
 const patch = hunk1 + hunk2;
-const header = (p = path, index = `index c78bf198..${blob.slice(0, 8)} 100644`) => `diff --git a/${p} b/${p}\n${index}\n--- a/${p}\n+++ b/${p}\n`;
+const headOf = (content: string, p: string) => applyTextHunks(content, p)!;
+const blob = gitBlobSha(headOf(baseContent, patch));
+const oldId = gitBlobSha(baseContent).slice(0, 8);
+const header = (p = path, index = `index ${oldId}..${blob.slice(0, 8)} 100644`) => `diff --git a/${p} b/${p}\n${index}\n--- a/${p}\n+++ b/${p}\n`;
 const diff = header() + patch;
 const file = { filename: path, status: "modified", additions: 1, deletions: 1, sha: blob };
 
-async function fetch(files: unknown[], raw: string, maxPatchChars = 200_000) {
-  return (await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars,
+async function fetch(files: unknown[], raw: string, maxPatchChars = 200_000, contents: Record<string, BaseContent> = { [path]: { content: baseContent } }) {
+  const reads: string[] = [];
+  const input = (await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars,
     fetchDiff: async () => raw,
     readJson: async suffix => suffix ? files : { head: { sha: head }, base: { sha: base }, changed_files: files.length },
+    readMergeBase: async () => mergeBase,
+    readFile: async (p, ref) => { reads.push(`${p}@${ref}`); return contents[p]; },
   })).input;
+  return Object.assign(input, { reads });
+}
+
+/** A one-file fixture whose blob ids follow from its base content and patch. */
+function edited(content: string, p: string) {
+  const sha = gitBlobSha(headOf(content, p));
+  const raw = header(path, `index ${gitBlobSha(content).slice(0, 8)}..${sha.slice(0, 8)} 100644`) + p;
+  return { file: { ...file, sha }, raw, contents: { [path]: { content } } };
 }
 
 describe("GitHub missing modified text patches", () => {
@@ -28,6 +43,7 @@ describe("GitHub missing modified text patches", () => {
     const input = await fetch([file], diff);
     expect(input.files[0].patch).toBe(patch);
     expect(input.files[0].unavailable).toBeUndefined();
+    expect(input.reads).toEqual([`${path}@${mergeBase}`]);
     const prepared = prepareReviewInput(input, { maxChars: 10_000 });
     expect(prepared.coverage.complete).toBe(true);
     expect(prepared.coverage.files[0]).toMatchObject({ state: "supplied", blobSha: blob });
@@ -42,27 +58,27 @@ describe("GitHub missing modified text patches", () => {
   });
 
   it("accepts an executable file whose mode did not change", async () => {
-    const input = await fetch([file], header(path, `index c78bf198..${blob.slice(0, 8)} 100755`) + patch);
+    const input = await fetch([file], header(path, `index ${oldId}..${blob.slice(0, 8)} 100755`) + patch);
     expect(input.files[0].patch).toBe(patch);
   });
 
   it("accepts zero-context insertion and deletion ranges", async () => {
-    const zero = "@@ -3,0 +4 @@\n+inserted\n@@ -23 +23,0 @@\n-gone\n";
-    const input = await fetch([file], header() + zero);
+    const zero = "@@ -3,0 +4 @@\n+inserted\n@@ -23 +23,0 @@\n-line 23\n";
+    const fixture = edited(baseContent, zero);
+    const input = await fetch([fixture.file], fixture.raw, 200_000, fixture.contents);
     expect(input.files[0].patch).toBe(zero);
   });
 
   it("accepts a file that grew from empty", async () => {
     const grown = "@@ -0,0 +1,2 @@\n+a\n+b\n";
-    const input = await fetch([{ ...file, additions: 2, deletions: 0 }], header() + grown);
+    const fixture = edited("", grown);
+    const input = await fetch([fixture.file], fixture.raw, 200_000, fixture.contents);
     expect(input.files[0].patch).toBe(grown);
   });
 
   const metadata: [string, Record<string, unknown>][] = [
     ["missing blob", { sha: undefined }], ["short blob", { sha: blob.slice(0, 8) }],
     ["other blob", { sha: "a".repeat(40) }], ["null blob", { sha: "0".repeat(40) }],
-    ["more additions", { additions: 2 }], ["fewer deletions", { deletions: 0 }],
-    ["missing counts", { additions: undefined }], ["noninteger count", { deletions: 1.5 }],
     ["renamed", { status: "renamed", previous_filename: "old.md" }], ["previous path", { previous_filename: "old.md" }],
     ["removed", { status: "removed" }], ["changed", { status: "changed" }],
     ["null patch", { patch: null }],
@@ -79,8 +95,8 @@ describe("GitHub missing modified text patches", () => {
     ["another file's section", header("other.md") + patch],
     ["wrong new blob", diff.replace(`..${blob.slice(0, 8)}`, "..aaaaaaaa")],
     ["short blob prefix", diff.replace(`..${blob.slice(0, 8)}`, `..${blob.slice(0, 6)}`)],
-    ["zero old blob", diff.replace("c78bf198..", "00000000..")],
-    ["same old and new blob", diff.replace("c78bf198..", `${blob.slice(0, 8)}..`)],
+    ["zero old blob", diff.replace(`${oldId}..`, "00000000..")],
+    ["same old and new blob", diff.replace(`${oldId}..`, `${blob.slice(0, 8)}..`)],
     ["symlink", diff.replace(" 100644", " 120000")],
     ["mode change", diff.replace(/^index (.*) 100644$/m, "old mode 100644\nnew mode 100755\nindex $1")],
     ["index without mode", diff.replace(" 100644\n", "\n")],
@@ -91,6 +107,8 @@ describe("GitHub missing modified text patches", () => {
     ["missing final newline", diff.slice(0, -1)],
     ["shifted second hunk", diff.replace("+21,6 @@", "+20,6 @@")],
     ["hunks out of order", header() + hunk2 + hunk1],
+    ["a hunk that does not match the base", diff.replace(" line 21\n", " line 99\n")],
+    ["an old blob id of another base", diff.replace(`index ${oldId}`, "index abcdef12")],
     ["overlapping hunks", header() + hunk1 + hunk1.replace("@@ -1,6 +1,7 @@", "@@ -4,6 +5,7 @@")],
     ["junk before the first hunk", header() + "garbage\n" + patch],
     ["trailing content", diff + "unexpected\n"],

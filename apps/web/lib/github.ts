@@ -1,6 +1,6 @@
 import { reviewPublicationSignal, type ReviewExecutionWindow } from "./review-capacity";
 import { readReviewJson } from "@/lib/review-fetch";
-import { fetchGitHubReviewInput } from "@/lib/github-review-input";
+import { fetchGitHubReviewInput, MAX_BASE_READ_BYTES } from "@/lib/github-review-input";
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getGithubAppConfig } from "@/lib/github-app-config";
@@ -518,6 +518,30 @@ export async function getPullRequestReviewInput(
       });
       if (!res.ok) throw new Error(`Failed to get review input: ${res.status}`);
       return readReviewJson(res);
+    },
+    readMergeBase: async ({ baseSha, headSha }) => {
+      const res = await fetchWithRetry(`${GITHUB_API}/repos/${owner}/${repo}/compare/${baseSha}...${headSha}?per_page=1`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+      });
+      if (!res.ok) throw new Error(`Failed to get merge base: ${res.status}`);
+      const sha = ((await res.json()) as { merge_base_commit?: { sha?: unknown } }).merge_base_commit?.sha;
+      return typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
+    },
+    readFile: async (path, ref) => {
+      const url = new URL(`${GITHUB_API}/repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`);
+      url.searchParams.set("ref", ref);
+      const res = await fetchWithRetry(url.toString(), {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.raw+json" },
+      });
+      if (!res.ok) throw new Error(`Failed to get base file: ${res.status}`);
+      if (Number(res.headers.get("content-length") ?? 0) > MAX_BASE_READ_BYTES) {
+        await res.body?.cancel();
+        return { tooLarge: true };
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length > MAX_BASE_READ_BYTES) return { tooLarge: true };
+      // A file that is not valid UTF-8 cannot rebuild its blob from the text diff.
+      try { return { content: new TextDecoder("utf-8", { fatal: true }).decode(bytes) }; } catch { return undefined; }
     },
   });
 }

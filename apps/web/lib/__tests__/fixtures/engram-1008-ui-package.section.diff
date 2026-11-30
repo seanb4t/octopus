@@ -1,0 +1,13 @@
+diff --git a/ui/package.json b/ui/package.json
+index 035837bc0..478533839 100644
+--- a/ui/package.json
++++ b/ui/package.json
+@@ -14,7 +14,7 @@
+   "devDependencies": {
+     "@lucide/svelte": "1.82.0",
+     "@sveltejs/adapter-static": "4.0.1",
+-    "@sveltejs/kit": "3.1.1",
++    "@sveltejs/kit": "3.4.1",
+     "@sveltejs/vite-plugin-svelte": "7.3.2",
+     "@tailwindcss/vite": "4.3.5",
+     "@testing-library/jest-dom": "8.0.0",

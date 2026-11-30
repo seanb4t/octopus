@@ -1,8 +1,13 @@
-import { reviewFilePriority, type ReviewInput, type ReviewFileInput } from "@/lib/review-coverage";
+import { inspectReviewPatch, reviewFilePriority, type ReviewInput, type ReviewFileInput } from "@/lib/review-coverage";
 import { createBinaryAssetEvidence, indexGitHubBinarySections } from "@/lib/review-binary-assets";
 import { indexGitHubDiffSections } from "@/lib/github-diff-sections";
 import { createEmptyFileEvidence } from "@/lib/github-empty-files";
-import { recoverGitHubTextPatch } from "@/lib/github-text-patches";
+import { needsBaseContent, recoverGitHubTextPatch, unavailableReason, type BaseContent } from "@/lib/github-text-patches";
+import { createRenameEvidence } from "@/lib/github-renamed-files";
+
+/** Limits of the base reads that prove a recovered patch (design D-2). */
+export const MAX_BASE_READ_BYTES = 1_000_000;
+export const MAX_BASE_READ_FILES = 20;
 
 type PullMetadata = { head?: { sha?: string }; base?: { sha?: string }; changed_files?: number };
 type ChangedFile = { filename: string; previous_filename?: string; status: string; patch?: string | null; additions?: number; deletions?: number; sha?: string };
@@ -15,6 +20,10 @@ export async function fetchGitHubReviewInput(options: {
   expectedHead: string | null;
   onDiffError?: (error: unknown, revision: { headSha: string; baseSha: string }) => void;
   maxPatchChars: number;
+  /** The merge base of the base and head commits, which the raw diff compares with. */
+  readMergeBase?: (revision: { headSha: string; baseSha: string }) => Promise<string | undefined>;
+  /** One file at a commit. Returns tooLarge past MAX_BASE_READ_BYTES, undefined when absent. */
+  readFile?: (path: string, ref: string) => Promise<BaseContent>;
 }): Promise<{ input: ReviewInput; rawDiff: string }> {
   const before = await options.readJson("") as PullMetadata;
   if (!before.head?.sha || !before.base?.sha || (options.expectedHead && before.head.sha !== options.expectedHead)) {
@@ -32,6 +41,17 @@ export async function fetchGitHubReviewInput(options: {
   const files: ReviewFileInput[] = [];
   let sourceChars = 0, supportingChars = 0;
   let inventoryComplete = false;
+  let mergeBase: Promise<string | undefined> | undefined;
+  let baseReads = 0;
+  const readBase = async (path: string): Promise<BaseContent> => {
+    if (!options.readMergeBase || !options.readFile) return;
+    if (baseReads >= MAX_BASE_READ_FILES) return { tooLarge: true };
+    baseReads++;
+    mergeBase ??= options.readMergeBase(revision).catch(() => undefined);
+    const ref = await mergeBase;
+    // A failed read leaves the file unproven, which is the result without a read.
+    return ref ? options.readFile(path, ref).catch(() => undefined) : undefined;
+  };
   const expectedFiles = Number.isSafeInteger(before.changed_files) && before.changed_files! >= 0 ? before.changed_files! : null;
   for (let page = 1; page <= 30; page++) {
     const response = await options.readJson(`/files?per_page=100&page=${page}`);
@@ -42,16 +62,28 @@ export async function fetchGitHubReviewInput(options: {
       const source = reviewFilePriority(file.filename) === 0;
       const remaining = source ? options.maxPatchChars * 2 - sourceChars : options.maxPatchChars / 2 - supportingChars;
       const reviewFile: ReviewFileInput = { path: file.filename, previousPath: file.previous_filename, change: file.status, additions: file.additions, deletions: file.deletions, blobSha: file.sha };
+      const section = textSections.get(file.filename);
+      const base = file.patch === undefined && needsBaseContent(reviewFile, section) ? await readBase(file.filename) : undefined;
       const availablePatch = file.patch === undefined
-        ? recoverGitHubTextPatch(reviewFile, revision, textSections.get(file.filename))
+        ? recoverGitHubTextPatch(reviewFile, revision, section, base)
         : file.patch;
+      if (file.patch === undefined && typeof availablePatch === "string") {
+        // The blob id proved the recovered patch. Past its patch limit GitHub
+        // reports 0 lines, so the counts come from the proven patch instead.
+        const parsed = inspectReviewPatch(availablePatch);
+        reviewFile.additions = parsed.additions;
+        reviewFile.deletions = parsed.deletions;
+      }
       const patch = typeof availablePatch === "string" && availablePatch.length <= Math.min(options.maxPatchChars, remaining) ? availablePatch : undefined;
       if (source) sourceChars += patch?.length ?? 0;
       else supportingChars += patch?.length ?? 0;
       reviewFile.patch = patch;
       reviewFile.unavailable = typeof availablePatch === "string" && patch === undefined ? "File exceeds retained patch budget" : undefined;
       if (file.patch === undefined) reviewFile.binaryEvidence = createBinaryAssetEvidence(reviewFile, revision, binarySections.get(file.filename));
-      if (file.patch == null) reviewFile.emptyEvidence = createEmptyFileEvidence(reviewFile, revision, textSections.get(file.filename));
+      if (file.patch == null) reviewFile.emptyEvidence = createEmptyFileEvidence(reviewFile, revision, section);
+      if (file.patch == null) reviewFile.renameEvidence = createRenameEvidence(reviewFile, revision, section);
+      if (reviewFile.patch === undefined && reviewFile.unavailable === undefined && !reviewFile.binaryEvidence
+        && !reviewFile.emptyEvidence && !reviewFile.renameEvidence) reviewFile.unavailable = unavailableReason(reviewFile, section, base);
       files.push(reviewFile);
     }
     if (response.length < 100 || (expectedFiles !== null && files.length >= expectedFiles)) {

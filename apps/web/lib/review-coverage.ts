@@ -3,6 +3,7 @@ import type { Ignore } from "ignore";
 import { buildGeneratedMatcher } from "@/lib/generated-files";
 import { validateBinaryAssetEvidence, type BinaryAssetEvidence } from "@/lib/review-binary-assets";
 import { validateEmptyFileEvidence, type EmptyFileEvidence } from "@/lib/github-empty-files";
+import { renameNote, validateRenameEvidence, type RenameEvidence } from "@/lib/github-renamed-files";
 import { isSafeFailureCode } from "@/lib/provider-failure";
 
 const defaultGenerated = buildGeneratedMatcher();
@@ -18,6 +19,7 @@ export type ReviewFileInput = {
   unavailable?: string;
   binaryEvidence?: BinaryAssetEvidence;
   emptyEvidence?: EmptyFileEvidence;
+  renameEvidence?: RenameEvidence;
 };
 
 export type ReviewInput = {
@@ -37,6 +39,7 @@ export type FileCoverage = {
   blobSha?: string;
   binaryEvidence?: BinaryAssetEvidence;
   emptyEvidence?: EmptyFileEvidence;
+  renameEvidence?: RenameEvidence;
   state: "supplied" | "partial" | "omitted" | "excluded" | "unavailable";
   reason?: string;
   patchSha256: string | null;
@@ -238,9 +241,16 @@ export function prepareReviewInput(input: ReviewInput, options: { maxChars: numb
       candidates.push({ file, record, header: emptyEvidence.rawSection + "Empty file (0 bytes)\n", hunks: [], complete: true });
       continue;
     }
+    const renameEvidence = validateRenameEvidence(file, input, file.renameEvidence);
+    if (fileHeader && renameEvidence) {
+      record.renameEvidence = renameEvidence;
+      record.patchSha256 = renameEvidence.rawSectionSha256;
+      candidates.push({ file, record, header: renameEvidence.rawSection + renameNote(renameEvidence), hunks: [], complete: true });
+      continue;
+    }
     if (!fileHeader || file.patch === undefined || file.unavailable) {
       record.state = "unavailable";
-      record.reason = !fileHeader ? "Path cannot be mapped safely" : file.unavailable ?? "Provider patch missing (binary or too large)";
+      record.reason = !fileHeader ? "Path cannot be mapped safely" : file.unavailable ?? "patch not proven";
       continue;
     }
     const parsed = inspectReviewPatch(file.patch);
