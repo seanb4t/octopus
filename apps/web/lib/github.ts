@@ -1,6 +1,7 @@
 import { reviewPublicationSignal, type ReviewExecutionWindow } from "./review-capacity";
 import { readReviewJson, readReviewText } from "@/lib/review-fetch";
 import { fetchGitHubReviewInput, MAX_BASE_READ_BYTES } from "@/lib/github-review-input";
+import { parseOctopusIgnore } from "@/lib/octopus-ignore";
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getGithubAppConfig } from "@/lib/github-app-config";
@@ -518,6 +519,13 @@ export async function getPullRequestReviewInput(
       });
       if (!res.ok) throw new Error(`Failed to get review input: ${res.status}`);
       return readReviewJson(res);
+    },
+    // The reviewer reads the same file at the same commit and applies it to the input.
+    readIgnored: async ({ baseSha }) => {
+      const content = await getFileContent(installationId, owner, repo, baseSha, ".octopusignore", token, undefined, undefined, { failOnError: true });
+      if (!content) return undefined;
+      const rules = parseOctopusIgnore(content);
+      return (path) => rules.ignores(path);
     },
     readMergeBase: async ({ baseSha, headSha }) => {
       const res = await fetchWithRetry(`${GITHUB_API}/repos/${owner}/${repo}/compare/${baseSha}...${headSha}?per_page=1`, {
