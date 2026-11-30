@@ -1,5 +1,6 @@
 import type { AiProvider } from "./providers";
 import { EmbeddingDimensionError, MissingEmbeddingKeyError, OllamaEmbeddingResponseError, OllamaEmbeddingUrlError } from "./embedding-error";
+import { LlmBudgetExceededError } from "./llm-budget";
 
 export type KeyOwner = "platform" | "organization" | "unknown";
 const OFFLINE_LOCAL_AGENT_MESSAGE = "No local agent is online for this organisation. Run `octp agent serve` on a machine with the API token.";
@@ -8,7 +9,7 @@ export class OfflineLocalAgentError extends Error {
   constructor() { super(OFFLINE_LOCAL_AGENT_MESSAGE); }
 }
 const SAFE_ERROR_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ConnectionRefused", "ETIMEDOUT", "ENETUNREACH", "EAI_AGAIN", "ENOTFOUND", "ENOENT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "PROVIDER_REFUSAL", "STREAM_TERMINATED"]);
-const ERROR_NAMES = new Set(["Error", "TypeError", "APIError", "APIConnectionError", "APIConnectionTimeoutError", "AuthenticationError", "PermissionDeniedError", "RateLimitError", "InternalServerError", "TimeoutError", "AbortError"]);
+const ERROR_NAMES = new Set(["Error", "TypeError", "APIError", "APIConnectionError", "APIConnectionTimeoutError", "AuthenticationError", "PermissionDeniedError", "RateLimitError", "InternalServerError", "TimeoutError", "AbortError", "LlmBudgetExceededError"]);
 
 /** Codes that may be shown to customers: the fixed allowlist and the forms derived from an HTTP status. */
 export const isSafeFailureCode = (code: unknown): code is string => typeof code === "string" && (SAFE_ERROR_CODES.has(code) || code === "unclassified" || /^http_[45]\d\d$/.test(code));
@@ -24,6 +25,7 @@ export function safeErrorDetails(error: unknown) {
       else if (value instanceof MissingEmbeddingKeyError) details.category ??= "embedding_key_missing";
       else if (value instanceof OllamaEmbeddingResponseError) details.category ??= "ollama_embedding_response_invalid";
       else if (value instanceof OllamaEmbeddingUrlError) details.category ??= "ollama_embedding_url_invalid";
+      else if (value instanceof LlmBudgetExceededError) details.category ??= "llm_budget_exceeded";
       const item = value as Record<string, unknown>;
       if (typeof item.name === "string" && ERROR_NAMES.has(item.name)) details.name = item.name;
       if (typeof item.code === "string" && SAFE_ERROR_CODES.has(item.code)) details.code ??= item.code;
