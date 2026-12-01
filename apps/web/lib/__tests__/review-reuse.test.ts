@@ -14,8 +14,9 @@ mock.module("@octopus/db", () => ({
 const { findReusableAttempt } = await import("../review-reuse");
 
 const M1 = "octopus-review";
-function coverage(head: string, fingerprint: string, opts: { complete?: boolean; model?: string; state?: string } = {}): ReviewCoverage {
+function coverage(head: string, fingerprint: string, opts: { complete?: boolean; model?: string; state?: string; rules?: string | null } = {}): ReviewCoverage {
   return {
+    ...(opts.rules === undefined ? {} : { repoRulesSha256: opts.rules }),
     version: 1, provider: "github", headSha: head, baseSha: "base", inventoryComplete: true, expectedFiles: 1,
     complete: opts.complete ?? true, files: [], limitations: [], diffFingerprint: fingerprint,
     assessment: { state: opts.state ?? "completed", model: opts.model ?? M1 },
@@ -69,6 +70,41 @@ describe("findReusableAttempt", () => {
   it("reuses the attempt of the model that is back in use", async () => {
     rows = [attempt(coverage("B", "X", { model: "M2" })), attempt(coverage("A", "X", { model: M1 }))];
     expect(await reusedHead(coverage("C", "X"), M1)).toBe("A");
+  });
+
+  it("reviews after the rules file changed on the base branch", async () => {
+    rows = [attempt(coverage("A", "X", { rules: "R1" }))];
+    expect(await reusedHead(coverage("B", "X", { rules: "R2" }))).toBeNull();
+  });
+
+  it("reviews after the switch turned on with a rules file on the base branch", async () => {
+    rows = [attempt(coverage("A", "X", { rules: null }))];
+    expect(await reusedHead(coverage("B", "X", { rules: "R1" }))).toBeNull();
+  });
+
+  it("reviews when the attempt had rules and the push has none", async () => {
+    rows = [attempt(coverage("A", "X", { rules: "R1" }))];
+    expect(await reusedHead(coverage("B", "X", { rules: null }))).toBeNull();
+  });
+
+  it("reuses after the switch turned on with no rules file", async () => {
+    rows = [attempt(coverage("A", "X", { rules: null }))];
+    expect(await reusedHead(coverage("B", "X", { rules: null }))).toBe("A");
+  });
+
+  it("reuses an attempt from before the rules hash when the push has no rules", async () => {
+    rows = [attempt(coverage("A", "X"))];
+    expect(await reusedHead(coverage("B", "X", { rules: null }))).toBe("A");
+  });
+
+  it("reuses when the rules stay the same", async () => {
+    rows = [attempt(coverage("A", "X", { rules: "R1" }))];
+    expect(await reusedHead(coverage("B", "X", { rules: "R1" }))).toBe("A");
+  });
+
+  it("reuses the older attempt that ran under the current rules", async () => {
+    rows = [attempt(coverage("B", "X", { rules: "R1" })), attempt(coverage("A", "X", { rules: "R2" }))];
+    expect(await reusedHead(coverage("C", "X", { rules: "R2" }))).toBe("A");
   });
 
   it("keeps the conclusion and the finding of a reused failure", async () => {

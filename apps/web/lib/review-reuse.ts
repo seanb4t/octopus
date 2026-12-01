@@ -11,7 +11,9 @@ type AttemptRow = { coverage: unknown; outcome: unknown };
 /**
  * One earlier attempt that a push can reuse: the attempt completed or was
  * itself a reuse, it has an outcome, its diff fingerprint equals the current
- * one, the same model is in use, and its head differs from the current head.
+ * one, the same model is in use, its head differs from the current head, and
+ * it ran under the same rules. An attempt from before the rules hash counts as
+ * one with no rules.
  */
 function reusableRow(row: AttemptRow, current: ReviewCoverage, model: string): ReusableAttempt | null {
   const prior = row.coverage as ReviewCoverage | null;
@@ -19,7 +21,8 @@ function reusableRow(row: AttemptRow, current: ReviewCoverage, model: string): R
   const state = prior?.assessment?.state;
   if (prior?.version !== 1 || prior.complete !== true || (state !== "completed" && state !== "reused")
     || !outcome || !prior.headSha || prior.headSha === current.headSha
-    || prior.diffFingerprint !== current.diffFingerprint || prior.assessment?.model !== model) return null;
+    || prior.diffFingerprint !== current.diffFingerprint || prior.assessment?.model !== model
+    || (prior.repoRulesSha256 ?? null) !== (current.repoRulesSha256 ?? null)) return null;
   return { coverage: prior, outcome };
 }
 
