@@ -24,6 +24,7 @@ const refusalFlow = process.argv.includes("--provider-refusal");
 const providerErrorPrivacy = process.argv.includes("--provider-error-privacy");
 const generationRetry = process.argv.includes("--generation-retry");
 const budgetRefusal = process.argv.includes("--budget-refusal");
+const repoConfigRef = process.argv.includes("--repo-config-ref");
 // The call that LiteLLM refuses for a used-up budget in the --budget-refusal scenario.
 let budgetStage: "embeddings" | "review" | null = null;
 const generationDiagnostic = process.argv.includes("--generation-failure-diagnostic") || generationRetry || budgetRefusal;
@@ -530,9 +531,15 @@ mock.module("@/lib/review-repository-preparation", () => ({
   deferReviewForRepository: async () => {},
 }));
 mock.module("@/lib/elasticsearch", () => ({ writeSyncLog: () => {}, deleteSyncLogs: async () => {} }));
+// The rules file of each commit, by sha. The reviewer names the commit it reads.
+let repoConfigByRef: Record<string, string> = {};
 mock.module("@/lib/repo-config", () => ({
-  fetchRepoConfigFile: async () => null, extractRepoConfigRules: async () => null,
-  buildRepoConfigUserBlock: () => "", normalizeRepoConfigFiles: () => [],
+  fetchRepoConfigFile: async ({ branch }: { branch: string }) => {
+    const raw = repoConfigByRef[branch];
+    return raw ? { source: ".octopus.md", rawContent: raw, truncated: false, contentHash: `hash-${raw.length}` } : null;
+  },
+  extractRepoConfigRules: async () => null,
+  buildRepoConfigUserBlock: () => "", normalizeRepoConfigFiles: () => [".octopus.md", "AGENTS.md", "CLAUDE.md"],
 }));
 
 const report = `## 🐙 Octopus Review
@@ -663,6 +670,32 @@ if (localClassification) {
   process.exit(0);
 }
 const { processReview } = await import("@/lib/reviewer");
+if (repoConfigRef) {
+  Object.assign(repo, { useRepoConfig: true, repoConfigFiles: null });
+  const base = "b".repeat(40);
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+  const cases: [string, Record<string, string>, string, string | null][] = [
+    ["edits", { [base]: "x".repeat(400), [pr.headSha]: "y".repeat(900) }, "[reviewer] Repo config: .octopus.md (400B)", "hash-400"],
+    ["adds", { [pr.headSha]: "y".repeat(900) }, "[reviewer] Repo config: no candidate file found in .octopus.md, AGENTS.md, CLAUDE.md", null],
+  ];
+  try {
+    for (const [name, files, expected, hash] of cases) {
+      repoConfigByRef = files;
+      pr.status = "pending"; logs.length = 0;
+      const attempts = archived.length;
+      await processReview("pr", { jobId: "fixture", deadlineEpochMs: Date.now() + 900000, signal: new AbortController().signal, remainingMs: () => 900000 });
+      const lines = logs.filter(line => line.startsWith("[reviewer] Repo config:"));
+      assert.equal(lines.length, 1, `a pull request that ${name} the rules file logs one rules line: ${lines.join(" | ")}`);
+      assert.ok(lines[0].startsWith(expected), `a pull request that ${name} the rules file is reviewed under the base rules: ${lines[0]}`);
+      assert.equal(archived.length, attempts + 1);
+      assert.equal((archived.at(-1)!.coverage as ReviewCoverage).repoRulesSha256, hash);
+      originalLog(`PASS a pull request that ${name} the rules file`);
+    }
+  } finally { console.log = originalLog; }
+  process.exit(0);
+}
 if (budgetRefusal) {
   const originalError = console.error;
   const errors: unknown[][] = [];

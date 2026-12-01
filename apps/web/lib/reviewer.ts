@@ -1494,6 +1494,27 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
     // carries the earlier findings forward, and the check run of that attempt.
     // A review requested by a comment always runs the model.
     coverage.diffFingerprint = diffFingerprint(diff);
+    // The rules file comes from the base commit, as .octopusignore does, so a
+    // pull request cannot change the rules of its own review. The hash of the
+    // file joins the reuse key, and the extraction runs only on a model call.
+    let repoConfigSource: Awaited<ReturnType<typeof fetchRepoConfigFile>> = null;
+    const repoConfigCandidates = repo.useRepoConfig ? normalizeRepoConfigFiles(repo.repoConfigFiles) : [];
+    if (repo.useRepoConfig) {
+      try {
+        repoConfigSource = await fetchRepoConfigFile({
+          provider: repo.provider,
+          installationId: installationId ?? null,
+          organizationId: org.id,
+          owner,
+          repo: repoName,
+          branch: inputBaseRef ?? "main",
+          candidates: repoConfigCandidates,
+        });
+      } catch (err) {
+        console.warn(`[reviewer] Repo config processing failed:`, safeErrorDetails(err));
+      }
+    }
+    coverage.repoRulesSha256 = repoConfigSource?.contentHash ?? null;
     const reusable = pr.triggerCommentId ? null : await findReusableAttempt(pr.id, coverage, reviewModel);
     if (reusable && reusable.coverage.headSha) {
       const short = reusable.coverage.headSha.slice(0, 7);
@@ -1936,22 +1957,13 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
     const conflictPrompt = enableConflict ? getConflictDetectionPrompt() : "";
     const reviewLanguage = resolveReviewLanguage(org.reviewLanguage);
 
-    // Repo-level config: opt-in per repo. Fetch from repo at PR head, then run a
-    // sandboxed Haiku pass to extract a clean rule list. Cached by content hash.
+    // Repo-level config: opt-in per repo. The file was read at the base commit
+    // before the reuse lookup. A sandboxed utility-model pass extracts a clean
+    // rule list from it. Cached by content hash.
     let repoConfigUserBlock = "";
     if (repo.useRepoConfig) {
       try {
-        const candidates = normalizeRepoConfigFiles(repo.repoConfigFiles);
-        const ref = pr.headSha ?? repo.defaultBranch ?? "main";
-        const source = await fetchRepoConfigFile({
-          provider: repo.provider,
-          installationId: installationId ?? null,
-          organizationId: org.id,
-          owner,
-          repo: repoName,
-          branch: ref,
-          candidates,
-        });
+        const source = repoConfigSource;
         if (source) {
           const extracted = await extractRepoConfigRules(repo.id, org.id, source);
           repoConfigUserBlock = buildRepoConfigUserBlock(extracted);
@@ -1959,7 +1971,7 @@ async function processReviewInternal(pullRequestId: string, executionWindow?: Re
             `[reviewer] Repo config: ${source.source} (${source.rawContent.length}B${source.truncated ? ", truncated" : ""}); extracted=${extracted ? (extracted.cached ? "cached" : "fresh") : "none"}`,
           );
         } else {
-          console.log(`[reviewer] Repo config: no candidate file found in ${candidates.join(", ")}`);
+          console.log(`[reviewer] Repo config: no candidate file found in ${repoConfigCandidates.join(", ")}`);
         }
       } catch (err) {
         console.warn(`[reviewer] Repo config processing failed:`, safeErrorDetails(err));

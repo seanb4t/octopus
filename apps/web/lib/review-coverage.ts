@@ -67,6 +67,8 @@ export type ReviewCoverage = {
   comment?: { receivedChars: number; suppliedChars: number; truncated: boolean; verifiedAsChangedSource: false };
   /** The fingerprint of the prepared diff, see diffFingerprint. A later push with the same one reuses the attempt. */
   diffFingerprint?: string;
+  /** The SHA-256 of the rules file the review read from the base commit, or null with no rules. A push reuses the attempt only under the same rules. */
+  repoRulesSha256?: string | null;
 };
 
 /**
