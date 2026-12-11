@@ -173,9 +173,14 @@ async function embedWithOpenAI(
     const supportsDimensionsArg = config.model.startsWith("text-embedding-3-");
     let res;
     try {
+      // Without an encoding_format, openai-node asks for base64 and decodes it.
+      // Some OpenAI-compatible gateways refuse base64 (LiteLLM's gemini/ route
+      // returns 400), and a gateway that drops the parameter returns floats
+      // that the SDK then decodes as base64, at a quarter of the length.
       res = await client.embeddings.create({
         model: config.model,
         input: batch,
+        encoding_format: "float",
         ...(supportsDimensionsArg ? { dimensions: config.dim } : {}),
       }, { signal });
     } catch (err) {

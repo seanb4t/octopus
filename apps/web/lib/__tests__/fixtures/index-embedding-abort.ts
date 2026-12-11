@@ -21,7 +21,7 @@ const server = createServer((req, res) => {
     if (scenario.endsWith("body")) { res.write('{"partial":'); started(); return; }
     res.setHeader("content-type", "application/json");
     return res.end(JSON.stringify(provider === "openai"
-      ? { data: [{ embedding: Buffer.from(new Float32Array([0.1]).buffer).toString("base64"), index: 0 }], usage: { prompt_tokens: 1, total_tokens: 1 } }
+      ? { data: [{ embedding: [0.1], index: 0 }], usage: { prompt_tokens: 1, total_tokens: 1 } }
       : { embeddings: [[0.1]] }));
   }
   res.statusCode = 404;

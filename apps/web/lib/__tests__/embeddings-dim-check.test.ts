@@ -16,6 +16,7 @@ mock.module("@/lib/ai-usage", () => ({
 
 // Returned embedding dim is the lever — tests reset it per case.
 let mockReturnedDim = QDRANT_DENSE_VECTOR_SIZE;
+let lastCreateArgs: Record<string, unknown> | undefined;
 
 mock.module("@/lib/ai-client", () => ({
   // No tracking → embeddings uses "text-embedding-3-large" default; with
@@ -37,11 +38,14 @@ mock.module("openai", () => {
   class StubOpenAI {
     static APIError = StubAPIError;
     embeddings = {
-      create: ({ input }: { input: string[] }) =>
-        Promise.resolve({
+      create: (args: { input: string[] }) => {
+        lastCreateArgs = args;
+        const { input } = args;
+        return Promise.resolve({
           data: input.map(() => ({ embedding: new Array(mockReturnedDim).fill(0.1) })),
           usage: { prompt_tokens: 1 },
-        }),
+        });
+      },
     };
   }
   return { default: StubOpenAI, APIError: StubAPIError };
@@ -67,6 +71,11 @@ describe("createEmbeddings — Qdrant dim validation", () => {
   // createEmbeddings hardcodes the default model — not the path this PR
   // is hardening.
   const TRACKING = { organizationId: "org-test", operation: "index-test" };
+
+  it("asks the provider for float vectors", async () => {
+    await createEmbeddings(["hello"], TRACKING);
+    expect(lastCreateArgs?.encoding_format).toBe("float");
+  });
 
   it("passes through when returned vectors match collection dim", async () => {
     mockReturnedDim = QDRANT_DENSE_VECTOR_SIZE;

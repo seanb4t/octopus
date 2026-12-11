@@ -128,7 +128,7 @@ try {
   reset(embedded);
   assert.deepEqual(await createEmbeddings(["a", "", "b"]), [vector, [], vector]);
   assert.deepEqual(urls, ["https://api.openai.com/v1/embeddings"]);
-  assert.deepEqual([hits[0].authorization, hits[0].body.encoding_format, hits[0].body.dimensions], [`Bearer ${KEYS.openai}`, "base64", 3]);
+  assert.deepEqual([hits[0].authorization, hits[0].body.encoding_format, hits[0].body.dimensions], [`Bearer ${KEYS.openai}`, "float", 3]);
 
   reset(hit => hit.body.input!.length > 1 ? failure(400, "Requested 400000 tokens, max 300000 tokens per request")() : embedded(hit));
   assert.deepEqual(await createEmbeddings(["a", "b", "c", "d"]), [vector, vector, vector, vector]);
