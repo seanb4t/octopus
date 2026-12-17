@@ -191,9 +191,13 @@ describe("computeGitDiff", () => {
 
   it("stops the whole process group when the server never answers", async () => {
     mode = "hang";
-    await expect(diff({ fetchTimeoutMs: 1_500 })).rejects.toThrow(/^time limit reached$/);
-    expect(readFileSync(calls, "utf8")).toContain(" fetch ");
-  }, 20_000);
+    // The limit covers git init too. On a stalled machine it can end there, so
+    // the limit grows until a run reaches the fetch.
+    for (let limit = 1_500; ; limit *= 2) {
+      await expect(diff({ fetchTimeoutMs: limit })).rejects.toThrow(/^time limit reached$/);
+      if (readFileSync(calls, "utf8").includes(" fetch ")) break;
+    }
+  }, 60_000);
 });
 
 describe("a raw diff that GitHub refuses with 406", () => {
