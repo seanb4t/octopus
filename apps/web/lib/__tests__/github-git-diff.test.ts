@@ -195,7 +195,7 @@ describe("computeGitDiff", () => {
     // the limit grows until a run reaches the fetch.
     for (let limit = 1_500; ; limit *= 2) {
       await expect(diff({ fetchTimeoutMs: limit })).rejects.toThrow(/^time limit reached$/);
-      if (readFileSync(calls, "utf8").includes(" fetch ")) break;
+      if (existsSync(calls) && readFileSync(calls, "utf8").includes(" fetch ")) break;
     }
   }, 60_000);
 });
