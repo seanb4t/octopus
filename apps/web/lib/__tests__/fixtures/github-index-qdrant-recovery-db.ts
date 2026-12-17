@@ -57,7 +57,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   return Response.json({ encoding: "base64", content: Buffer.from("export const synthetic = 1;").toString("base64") });
 }) as typeof fetch;
 const { prisma } = await import("@octopus/db");
-const { getQdrantClient, getRepoChunks, searchSimilarChunks, COLLECTION_NAME } = await import("../../qdrant");
+const { getQdrantClient, selectAnalysisChunks, searchSimilarChunks, COLLECTION_NAME } = await import("../../qdrant");
 const { repositoryCodeFilter } = await import("../../repository-index-storage");
 const { dispatchDeferredIndexes } = await import("../../github-deferred-index");
 const { registerWorkers } = await import("../../queue-workers");
@@ -131,9 +131,9 @@ try {
   const stored = await qdrant.scroll(COLLECTION_NAME, { filter: repositoryCodeFilter(repo.id, completed.activeIndexGeneration), limit: 100, with_payload: true });
   assert.equal(stored.points.length, 12);
   assert.ok(stored.points.every(point => point.payload?.indexGeneration === completed.activeIndexGeneration));
-  const chunks = await getRepoChunks(repo.id, 50);
+  const { chunks } = await selectAnalysisChunks(repo.id, 50);
   assert.equal(chunks.length, 12);
-  assert.ok(chunks.every(chunk => chunk.includes("synthetic")));
+  assert.ok(chunks.every(chunk => chunk.text.includes("synthetic")));
   const matches = await searchSimilarChunks(repo.id, [1, 0, 0, 0], 20);
   assert.equal(matches.length, 12);
   assert.equal(new Set(matches.map(point => point.filePath)).size, 12);

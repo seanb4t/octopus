@@ -1,9 +1,11 @@
+import ignore from "ignore";
 import { inspectReviewPatch, reviewFilePriority, type ReviewInput, type ReviewFileInput } from "@/lib/review-coverage";
 import { createBinaryAssetEvidence, indexGitHubBinarySections } from "@/lib/review-binary-assets";
 import { indexGitHubDiffSections } from "@/lib/github-diff-sections";
 import { createEmptyFileEvidence } from "@/lib/github-empty-files";
 import { needsBaseContent, recoverGitHubTextPatch, unavailableReason, type BaseContent } from "@/lib/github-text-patches";
 import { createRenameEvidence } from "@/lib/github-renamed-files";
+import { buildGeneratedMatcher } from "@/lib/generated-files";
 
 /** Limits of the base reads that prove a recovered patch (design D-2). */
 export const MAX_BASE_READ_BYTES = 1_000_000;
@@ -16,7 +18,7 @@ type ChangedFile = { filename: string; previous_filename?: string; status: strin
  * content can declare coverage; only provider pagination and pinned revisions do. */
 export async function fetchGitHubReviewInput(options: {
   readJson: (suffix: string) => Promise<unknown>;
-  fetchDiff: () => Promise<string>;
+  fetchDiff: (revision: { headSha: string; baseSha: string }) => Promise<string>;
   expectedHead: string | null;
   onDiffError?: (error: unknown, revision: { headSha: string; baseSha: string }) => void;
   maxPatchChars: number;
@@ -24,7 +26,7 @@ export async function fetchGitHubReviewInput(options: {
   readMergeBase?: (revision: { headSha: string; baseSha: string }) => Promise<string | undefined>;
   /** One file at a commit. Returns tooLarge past MAX_BASE_READ_BYTES, undefined when absent. */
   readFile?: (path: string, ref: string) => Promise<BaseContent>;
-  /** The .octopusignore rules at the PR base. An ignored file uses no base read. */
+  /** The .octopusignore rules at the PR base. An ignored file uses no base read and no patch budget. */
   readIgnored?: (revision: { headSha: string; baseSha: string }) => Promise<((path: string) => boolean) | undefined>;
 }): Promise<{ input: ReviewInput; rawDiff: string }> {
   const before = await options.readJson("") as PullMetadata;
@@ -33,7 +35,7 @@ export async function fetchGitHubReviewInput(options: {
   }
   // Preserve the existing large-PR delegation boundary. That path must also
   // report unknown coverage until it has an independently verified inventory.
-  const rawDiff = await options.fetchDiff().catch(error => {
+  const rawDiff = await options.fetchDiff({ headSha: before.head.sha, baseSha: before.base.sha }).catch(error => {
     options.onDiffError?.(error, { headSha: before.head!.sha!, baseSha: before.base!.sha! });
     throw error;
   });
@@ -44,14 +46,14 @@ export async function fetchGitHubReviewInput(options: {
   let sourceChars = 0, supportingChars = 0;
   let inventoryComplete = false;
   let mergeBase: Promise<string | undefined> | undefined;
-  let ignored: Promise<((path: string) => boolean) | undefined> | undefined;
+  // The review drops an ignored file later, so it must not use up a limit here.
+  // If the rules cannot be read, every file counts, and the later filter still applies.
+  const ignored = await options.readIgnored?.(revision).catch(() => undefined);
+  const generated = buildGeneratedMatcher();
   let baseReads = 0;
   const readBase = async (path: string): Promise<BaseContent> => {
     if (!options.readMergeBase || !options.readFile) return;
-    // The review drops an ignored file later, so its read would only spend the limit.
-    // If the rules cannot be read, every file counts, and the later filter still applies.
-    ignored ??= options.readIgnored?.(revision).catch(() => undefined) ?? Promise.resolve(undefined);
-    if ((await ignored)?.(path)) return;
+    if (ignored?.(path)) return;
     if (baseReads >= MAX_BASE_READ_FILES) return { tooLarge: true };
     baseReads++;
     mergeBase ??= options.readMergeBase(revision).catch(() => undefined);
@@ -67,7 +69,11 @@ export async function fetchGitHubReviewInput(options: {
       const file = value as ChangedFile;
       if (typeof file.filename !== "string" || typeof file.status !== "string") throw new Error("Invalid GitHub changed-file entry");
       const source = reviewFilePriority(file.filename) === 0;
-      const remaining = source ? options.maxPatchChars * 2 - sourceChars : options.maxPatchChars / 2 - supportingChars;
+      // The matchers throw on a path that is not relative to the repository.
+      const excluded = ignore.isPathValid(file.filename)
+        && (ignored?.(file.filename) || generated.ignores(file.filename));
+      const remaining = excluded ? options.maxPatchChars
+        : source ? options.maxPatchChars * 2 - sourceChars : options.maxPatchChars / 2 - supportingChars;
       const reviewFile: ReviewFileInput = { path: file.filename, previousPath: file.previous_filename, change: file.status, additions: file.additions, deletions: file.deletions, blobSha: file.sha };
       const section = textSections.get(file.filename);
       const base = file.patch === undefined && needsBaseContent(reviewFile, section) ? await readBase(file.filename) : undefined;
@@ -82,8 +88,9 @@ export async function fetchGitHubReviewInput(options: {
         reviewFile.deletions = parsed.deletions;
       }
       const patch = typeof availablePatch === "string" && availablePatch.length <= Math.min(options.maxPatchChars, remaining) ? availablePatch : undefined;
-      if (source) sourceChars += patch?.length ?? 0;
-      else supportingChars += patch?.length ?? 0;
+      const counted = excluded ? 0 : patch?.length ?? 0;
+      if (source) sourceChars += counted;
+      else supportingChars += counted;
       reviewFile.patch = patch;
       reviewFile.unavailable = typeof availablePatch === "string" && patch === undefined ? "File exceeds retained patch budget" : undefined;
       if (file.patch === undefined) reviewFile.binaryEvidence = createBinaryAssetEvidence(reviewFile, revision, binarySections.get(file.filename));

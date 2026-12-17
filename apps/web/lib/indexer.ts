@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { gitAuthEnv, gitHubAuthHeader } from "@/lib/git-auth-env";
 import { getInstallationToken, getFileContent as ghGetFileContent, getRepositoryDetails } from "@/lib/github";
 import { githubIndexRateScope } from "@/lib/github-index-rate-scope";
 import { githubIndexFetch, GitHubIndexDeferredError, GitHubIndexUnavailableError } from "@/lib/github-index-fetch";
@@ -105,13 +106,7 @@ export async function collectFileRecency(
       signal: controller.signal,
       env: {
         ...process.env,
-        ...(authHeader
-          ? {
-              GIT_CONFIG_COUNT: "1",
-              GIT_CONFIG_KEY_0: "http.extraHeader",
-              GIT_CONFIG_VALUE_0: `Authorization: ${authHeader}`,
-            }
-          : {}),
+        ...(authHeader ? gitAuthEnv(authHeader) : {}),
       },
     });
     // --no-renames keeps the diff to trees, which the blob-less clone holds. Rename
@@ -258,9 +253,7 @@ export async function indexRepository(
           signal: cloneController.signal,
           env: {
             ...process.env,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: "http.extraHeader",
-            GIT_CONFIG_VALUE_0: `Authorization: ${gitAuthHeader}`,
+            ...gitAuthEnv(gitAuthHeader),
           },
         });
       } catch (err) {
@@ -525,10 +518,9 @@ export async function indexRepository(
     }
 
     if (process.env.INDEX_FILE_RECENCY === "true") {
-      const basicAuth = Buffer.from(`x-access-token:${token}`).toString("base64");
       recencyMap = await collectFileRecency(
         `https://github.com/${fullName}.git`,
-        `Basic ${basicAuth}`,
+        gitHubAuthHeader(token),
         activeBranch,
         onLog,
         signal,

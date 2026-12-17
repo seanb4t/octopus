@@ -13,6 +13,9 @@ export const unavailableReasons = {
   notProven: "patch not proven",
 } as const;
 
+/** Stands in for the patch of a file in the diff rebuilt from the files API. */
+export const missingPatchText = "(binary or too large)";
+
 /** The content of a file at the merge base, as one base read returned it. */
 export type BaseContent = { content: string } | { tooLarge: true } | undefined;
 
@@ -41,7 +44,8 @@ export function recoverGitHubTextPatch(
 
 /** The fixed reason for a file that has no patch after recovery and no evidence. */
 export function unavailableReason(file: ReviewFileInput, section: string | undefined, base?: BaseContent): string {
-  if (!section) return unavailableReasons.cutOff;
+  // After the three header lines, only a rebuilt section holds this text as a whole line.
+  if (!section || section.split("\n", 4)[3] === missingPatchText) return unavailableReasons.cutOff;
   if (/^(?:Binary files |GIT binary patch)/m.test(section)) return unavailableReasons.binary;
   if (/^(?:old|new) mode /m.test(section)) return unavailableReasons.mode;
   if (file.change === "renamed") return unavailableReasons.renameEdit;

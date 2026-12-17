@@ -2,6 +2,9 @@ import { reviewPublicationSignal, type ReviewExecutionWindow } from "./review-ca
 import { readReviewJson, readReviewText } from "@/lib/review-fetch";
 import { fetchGitHubReviewInput, MAX_BASE_READ_BYTES } from "@/lib/github-review-input";
 import { parseOctopusIgnore } from "@/lib/octopus-ignore";
+import { gitHubAuthHeader } from "@/lib/git-auth-env";
+import { computeGitDiff, GitDiffError } from "@/lib/github-git-diff";
+import { missingPatchText } from "@/lib/github-text-patches";
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getGithubAppConfig } from "@/lib/github-app-config";
@@ -506,13 +509,23 @@ export async function getPullRequestReviewInput(
   installationId: number, owner: string, repo: string, prNumber: number, expectedHead: string | null,
 ) {
   const token = await getInstallationToken(installationId);
+  const readMergeBase = async ({ baseSha, headSha }: { baseSha: string; headSha: string }) => {
+    const res = await fetchWithRetry(`${GITHUB_API}/repos/${owner}/${repo}/compare/${baseSha}...${headSha}?per_page=1`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) throw new Error(`Failed to get merge base: ${res.status}`);
+    // The compare response lists the changed files too, so its read is bounded.
+    const sha = (await readReviewJson<{ merge_base_commit?: { sha?: unknown } }>(res)).merge_base_commit?.sha;
+    return typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
+  };
   return fetchGitHubReviewInput({
     expectedHead,
     onDiffError: (error, revision) => {
       if (error instanceof LargePrError) Object.assign(error.meta, revision);
     },
     maxPatchChars: MAX_FETCH_DIFF_CHARS,
-    fetchDiff: () => getPullRequestDiff(installationId, owner, repo, prNumber, token),
+    fetchDiff: (revision) => getPullRequestDiff(installationId, owner, repo, prNumber, token,
+      { headSha: revision.headSha, mergeBase: () => readMergeBase(revision) }),
     readJson: async (suffix) => {
       const res = await fetchWithRetry(`${GITHUB_API}/repos/${owner}/${repo}/pulls/${prNumber}${suffix}`, {
         headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
@@ -527,15 +540,7 @@ export async function getPullRequestReviewInput(
       const rules = parseOctopusIgnore(content);
       return (path) => rules.ignores(path);
     },
-    readMergeBase: async ({ baseSha, headSha }) => {
-      const res = await fetchWithRetry(`${GITHUB_API}/repos/${owner}/${repo}/compare/${baseSha}...${headSha}?per_page=1`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
-      });
-      if (!res.ok) throw new Error(`Failed to get merge base: ${res.status}`);
-      // The compare response lists the changed files too, so its read is bounded.
-      const sha = (await readReviewJson<{ merge_base_commit?: { sha?: unknown } }>(res)).merge_base_commit?.sha;
-      return typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
-    },
+    readMergeBase,
     readFile: async (path, ref) => {
       const url = new URL(`${GITHUB_API}/repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`);
       url.searchParams.set("ref", ref);
@@ -557,6 +562,8 @@ export async function getPullRequestDiff(
   prNumber: number,
   /** Pre-resolved token (bot-account mode). Skips getInstallationToken when provided. */
   providedToken?: string,
+  /** The commits to compare with Git when GitHub refuses to render the diff. */
+  revision?: { headSha: string; mergeBase: () => Promise<string | undefined> },
 ): Promise<string> {
   const token = providedToken ?? await getInstallationToken(installationId);
   const res = await fetchWithRetry(
@@ -569,8 +576,10 @@ export async function getPullRequestDiff(
     },
   );
 
-  if (res.ok) {
-    const diff = await res.text();
+  const diff = res.ok ? await res.text()
+    : res.status === 406 && revision ? await getPullRequestDiffViaGit(token, owner, repo, prNumber, revision)
+    : undefined;
+  if (diff !== undefined) {
     // Intentional: the internal-cli (clone + git diff) handoff now triggers at
     // the raw-fetch ceiling (MAX_FETCH_DIFF_CHARS), not the review cap. Below the
     // ceiling the standard path fetches the whole diff, excludes generated /
@@ -592,7 +601,8 @@ export async function getPullRequestDiff(
     return diff;
   }
 
-  // GitHub returns 406 when the .diff endpoint can't render (>300 files).
+  // GitHub returns 406 when the .diff endpoint can't render (>300 files or
+  // >20,000 lines) and Git gave no diff either.
   // Try the /files fallback; if it also overflows, escalate to LargePrError
   // (only when internal-cli routing is enabled — otherwise return the
   // truncated reconstruction and let the review engine handle it).
@@ -616,6 +626,34 @@ export async function getPullRequestDiff(
   }
 
   throw new Error(`Failed to get PR diff: ${res.status}`);
+}
+
+/** The real diff after a 406. The /files fallback has no rename or empty-file headers. */
+async function getPullRequestDiffViaGit(
+  token: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  revision: { headSha: string; mergeBase: () => Promise<string | undefined> },
+): Promise<string | undefined> {
+  let reason = "merge base unavailable";
+  try {
+    const mergeBase = await revision.mergeBase();
+    if (mergeBase) {
+      const diff = await computeGitDiff({
+        cloneUrl: `https://github.com/${owner}/${repo}.git`,
+        authHeader: gitHubAuthHeader(token),
+        mergeBase,
+        headSha: revision.headSha,
+      });
+      console.log(`[github] Diff of ${owner}/${repo}#${prNumber} computed with git after a 406`);
+      return diff;
+    }
+  } catch (error) {
+    if (error instanceof GitDiffError) reason = error.reason;
+  }
+  console.warn(`[github] No git diff for ${owner}/${repo}#${prNumber}: ${reason}`);
+  return undefined;
 }
 
 // Gates the LargePrError → internal-cli handoff. When off, oversized diffs
@@ -658,7 +696,7 @@ async function getPullRequestDiffViaFiles(
 
     for (const file of files) {
       const header = `diff --git a/${file.filename} b/${file.filename}\n--- a/${file.filename}\n+++ b/${file.filename}\n`;
-      const patch = file.patch ?? "(binary or too large)";
+      const patch = file.patch ?? missingPatchText;
       const entry = header + patch + "\n";
 
       patches.push(entry);
