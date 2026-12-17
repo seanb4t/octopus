@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,13 +9,14 @@ import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { gitHubAuthHeader } from "@/lib/git-auth-env";
 import { computeGitDiff } from "@/lib/github-git-diff";
-import { fetchGitHubReviewInput } from "@/lib/github-review-input";
 import { gitBlobSha, unavailableReasons } from "@/lib/github-text-patches";
 import { prepareReviewInput } from "@/lib/review-coverage";
 
 mock.module("server-only", () => ({}));
 mock.module("@octopus/db", () => ({ prisma: {} }));
-const { getPullRequestDiff } = await import("@/lib/github");
+const { getPullRequestReviewInput } = await import("@/lib/github");
+const { clearGithubAppConfigCache } = await import("@/lib/github-app-config");
+const appEnv = { GITHUB_APP_ID: process.env.GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY: process.env.GITHUB_APP_PRIVATE_KEY };
 
 const token = "ghs_fixtureInstallationToken";
 const authHeader = gitHubAuthHeader(token);
@@ -200,29 +202,48 @@ describe("a raw diff that GitHub refuses with 406", () => {
     { filename: "lib/new.ts", previous_filename: "src/old.ts", status: "renamed", additions: 0, deletions: 0, sha: gitBlobSha("export const moved = 1;\n") },
     { filename: "src/empty.ts", status: "added", additions: 0, deletions: 0, sha: gitBlobSha("") },
   ];
-  const coverage = async (readMergeBase: () => Promise<string | undefined>) => {
+  /** The whole path of a review, where only the replies of GitHub are fixtures. */
+  const coverage = async (mergeBaseReply: () => Response) => {
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const accept = new Headers(init?.headers).get("accept");
-      if (accept === "application/vnd.github.diff") return new Response(null, { status: 406 });
-      if (String(input).includes("/pulls/7/files")) return Response.json(files);
-      return new Response(null, { status: 404 });
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/access_tokens")) return Response.json({ token });
+      if (path === `/repos/acme/app/compare/${baseHead}...${head}`) return mergeBaseReply();
+      if (path === "/repos/acme/app/pulls/7/files") return Response.json(files);
+      if (path !== "/repos/acme/app/pulls/7") return new Response(null, { status: 404 });
+      if (new Headers(init?.headers).get("accept") === "application/vnd.github.diff") return new Response(null, { status: 406 });
+      return Response.json({ head: { sha: head }, base: { sha: baseHead }, changed_files: files.length });
     }) as typeof fetch;
-    const { input } = await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars: 100_000,
-      fetchDiff: revision => getPullRequestDiff(0, "acme", "app", 7, token, { headSha: revision.headSha, mergeBase: readMergeBase }),
-      readJson: async suffix => suffix ? files : { head: { sha: head }, base: { sha: baseHead }, changed_files: files.length },
-    });
-    return prepareReviewInput(input, { maxChars: 100_000 }).coverage;
+    const { input, rawDiff } = await getPullRequestReviewInput(0, "acme", "app", 7, head);
+    return { rawDiff, ...prepareReviewInput(input, { maxChars: 100_000 }).coverage };
   };
+  const compared = () => Response.json({ merge_base_commit: { sha: mergeBase } });
 
-  it("is computed with git, so every file is supplied", async () => {
-    const result = await coverage(async () => mergeBase);
+  beforeEach(() => {
+    process.env.GITHUB_APP_ID = "1";
+    process.env.GITHUB_APP_PRIVATE_KEY = generateKeyPairSync("rsa", {
+      modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    }).privateKey;
+    clearGithubAppConfigCache();
+  });
+
+  afterEach(() => {
+    for (const name of ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"] as const) {
+      if (appEnv[name] === undefined) delete process.env[name];
+      else process.env[name] = appEnv[name];
+    }
+    clearGithubAppConfigCache();
+  });
+
+  it("is computed with git from the merge base, so every file is supplied", async () => {
+    const result = await coverage(compared);
     expect(result.files.map(f => [f.path, f.state])).toEqual(files.map(f => [f.filename, "supplied"]));
     expect(result.complete).toBe(true);
+    expect(result.rawDiff).not.toContain("later.ts");
   });
 
   it("falls back to the files API when git fails, and names the reason", async () => {
     mode = "refuse-contents";
-    const result = await coverage(async () => mergeBase);
+    const result = await coverage(compared);
     expect(result.files.map(f => [f.state, f.reason])).toEqual([
       ["supplied", undefined], ["unavailable", unavailableReasons.cutOff], ["unavailable", unavailableReasons.cutOff],
     ]);
@@ -230,7 +251,7 @@ describe("a raw diff that GitHub refuses with 406", () => {
   });
 
   it("falls back when the merge base cannot be read", async () => {
-    const result = await coverage(async () => { throw new Error("compare failed"); });
+    const result = await coverage(() => new Response(null, { status: 404 }));
     expect(result.files[0].state).toBe("supplied");
     expect(result.files[1].reason).toBe(unavailableReasons.cutOff);
     expect(output).toContain("[github] No git diff for acme/app#7: merge base unavailable");
