@@ -48,7 +48,17 @@ describe("bounded changed-source capacity", () => {
     const result = prepareReviewInput(oversized, { maxChars: MAX_DIFF_CHARS, generated });
     expect(result.diff.length).toBeLessThanOrEqual(MAX_DIFF_CHARS);
     expect(result.coverage.complete).toBe(false);
-    expect(result.coverage.files[0].state).toBe("omitted");
-    expect(reviewCheckResult(result.coverage, false, 0).conclusion).toBe("failure");
+    expect(result.coverage.files[0]).toMatchObject({ state: "omitted", reason: "Review input budget exhausted" });
+    expect(reviewCheckResult(result.coverage, false, 0)).toMatchObject({
+      conclusion: "failure", title: "Review incomplete — input coverage missing",
+    });
+  });
+
+  it("counts the file headers, and is complete at exactly the budget", () => {
+    const total = prepareReviewInput(input, { maxChars: MAX_DIFF_CHARS, generated }).diff.length;
+    expect(prepareReviewInput(input, { maxChars: total, generated }).coverage.complete).toBe(true);
+    const over = prepareReviewInput(input, { maxChars: total - 1, generated }).coverage;
+    expect(over.complete).toBe(false);
+    expect(over.files.filter(f => f.state === "omitted" || f.state === "partial")).toHaveLength(1);
   });
 });

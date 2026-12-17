@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fetchGitHubReviewInput, MAX_BASE_READ_BYTES, MAX_BASE_READ_FILES } from "@/lib/github-review-input";
-import { gitBlobSha, unavailableReasons, type BaseContent } from "@/lib/github-text-patches";
+import { gitBlobSha, missingPatchText, unavailableReasons, type BaseContent } from "@/lib/github-text-patches";
 import { prepareReviewInput } from "@/lib/review-coverage";
 import { readReviewText } from "@/lib/review-fetch";
 
@@ -147,6 +147,45 @@ describe("the fixed reasons", () => {
     const input = await fetch([{ filename: p, status: "modified", additions: 0, deletions: 0, sha: "2".repeat(40) }], raw,
       { contents: { [`${p}@${base}`]: { tooLarge: true } } });
     expect(input.files[0].unavailable).toBe(unavailableReasons.tooLarge);
+  });
+});
+
+describe("a section rebuilt from the files API", () => {
+  const path = "src/new.ts";
+  const file = { filename: path, previous_filename: "src/old.ts", status: "renamed", additions: 0, deletions: 0, sha: "3".repeat(40) };
+  const head = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n`;
+
+  it("names the missing raw diff, not an edit", async () => {
+    const input = await fetch([file], head + `${missingPatchText}\n`);
+    expect(input.files[0].unavailable).toBe(unavailableReasons.cutOff);
+  });
+
+  it("does not match the text after a carriage return in a content line", async () => {
+    const input = await fetch([file], `diff --git a/src/old.ts b/${path}\nsimilarity index 90%\n@@ -1 +1 @@\n+x\r${missingPatchText}\n`);
+    expect(input.files[0].unavailable).toBe(unavailableReasons.renameEdit);
+  });
+});
+
+describe("the patch budget of the fetch", () => {
+  const added = (filename: string, chars: number) => ({
+    filename, status: "added", additions: 1, deletions: 0, sha: "3".repeat(40), patch: `@@ -0,0 +1 @@\n+${"x".repeat(chars)}\n`,
+  });
+  const run = async (files: ReturnType<typeof added>[], readIgnored?: () => Promise<(path: string) => boolean>) =>
+    (await fetchGitHubReviewInput({ expectedHead: head, maxPatchChars: 10_000, fetchDiff: async () => "", readIgnored,
+      readJson: async suffix => suffix ? files : { head: { sha: head }, base: { sha: base }, changed_files: files.length },
+    })).input.files.at(-1)!;
+  const large = ["a", "b"].map(n => added(`static/${n}.md`, 4_000));
+  const doc = added("docs/guide.md", 1_000);
+
+  it("spends nothing on files that .octopusignore drops", async () => {
+    expect((await run([...large, doc])).unavailable).toBe("File exceeds retained patch budget");
+    expect((await run([...large, doc], async () => path => path.startsWith("static/"))).patch).toBe(doc.patch);
+  });
+
+  it("spends nothing on files that the default generated rules drop", async () => {
+    const locks = ["a", "b", "c"].map(n => added(`${n}/yarn.lock`, 9_000));
+    const source = added("src/main.ts", 9_000);
+    expect((await run([...locks, source])).patch).toBe(source.patch);
   });
 });
 
